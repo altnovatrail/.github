@@ -17,6 +17,7 @@ NovaTrail is a universal open platform for adaptive learning, interactive lesson
 | [api](https://github.com/altnovatrail/api) | the platform service: accounts, attempts, checks, the learner model and the engine | 2. First slice with learners |
 | [canvas](https://github.com/altnovatrail/canvas) | the canvases: the kinds, the layers, the learner's strokes, and the samples page for eval | 2. First slice with learners |
 | [skill-map](https://github.com/altnovatrail/skill-map) | the skill map | 2. First slice with learners |
+| [picture-kit](https://github.com/altnovatrail/picture-kit) | the pictures of tasks: a scene of JSON checked, drawn as SVG with Noto Emoji's objects and worded as its text alternative | 2. First slice with learners |
 | [app](https://github.com/altnovatrail/app) | the web app for learners and the adults beside them | 2. First slice with learners |
 | [infra](https://github.com/altnovatrail/infra) | shared infrastructure: OpenTofu, domains, logs, deployment and self-hosting | 2. First slice with learners |
 
