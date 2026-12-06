@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A stand-in for gh, for the calls of release.yml's steps "The npm package of the release", "The
-# previous release's file" and "Verify the release", and of self-release.yml's "Work out the
-# version". gh release download <tag> --repo <repository> --dir <folder> --pattern <name>...
+# previous release's file", "Publish the release" and "Verify the release", and of self-release.yml's
+# "Work out the version". gh release download <tag> --repo <repository> --dir <folder> --pattern <name>...
 # copies into the folder each file release_files put in the release whose name a pattern names
 # whole, as the steps name them, not by globs; when no pattern names any file, it fails, as gh does
 # with "no assets match the file pattern". gh release verify-asset checks nothing, nor gh release
@@ -9,6 +9,22 @@
 # gh-verify-asset or gh-view, 0 unless told otherwise. gh release verify <tag> --repo <repository>
 # --format json prints the attestation stub/gh-verify.json holds, after as many failed calls as
 # stub/gh-verify.fails says.
+#
+# The releases of "Publish the release" are kept in run/releases/ for the one run: drafts, their
+# ids a line each, the first the one gh finds by the tag — from stub/releases/drafts, the drafts an
+# earlier run left, when the case wrote any —, published, the id of the one published, and
+# <id>.tsv, each file a release holds by its name, sha256:<digest> and state. gh release create
+# makes a draft of id 100 and on, unless stub/gh-create.err holds what it fails with, or
+# stub/gh-create.nodraft makes it make none. gh release view <tag> --json <fields> --jq <filter>
+# answers for the first draft, then the published one, as gh does, by jq itself; with no release,
+# "release not found". gh release upload <tag> <file>... adds the files to the first draft, and
+# refuses a name it holds without --clobber; line N of stub/gh-upload.answers says what call N
+# does: ok, "limit K" — K files, the next one half, then GitHub's secondary rate limit —, or
+# "fail K" — K files, then a refusal of another kind. gh release edit <tag> --draft=false --latest
+# publishes the first draft, unless stub/gh-edit.err holds what it fails with, and fails all the
+# same when stub/gh-edit.lost is there, as when its answer is lost. gh api
+# repos/<repository>/releases/<id> --jq .draft says whether that release is a draft, and gh api
+# --method DELETE on it deletes it, unless stub/gh-delete.exit says otherwise.
 set -euo pipefail
 state=$(cd -- "${0%/*}/.." && pwd -P)
 # shellcheck source=tests/stubs/record.sh
@@ -19,10 +35,173 @@ unexpected() {
     echo "gh: the stand-in $1" >&2
     exit 2
 }
+releases="$state/run/releases"
+if [ ! -d "$releases" ]; then
+    mkdir -p "$releases"
+    if [ -f "$state/stub/releases/drafts" ]; then cp "$state/stub/releases/drafts" "$releases/drafts"; fi
+fi
+touch "$releases/drafts"
+first_draft() {
+    head -n 1 "$releases/drafts"
+}
+# The release gh finds by the tag: the first draft, else the published one.
+found() {
+    local id
+    id=$(first_draft)
+    if [ -n "$id" ]; then
+        printf '%s true\n' "$id"
+    elif [ -f "$releases/published" ]; then
+        printf '%s false\n' "$(cat "$releases/published")"
+    fi
+}
+add_asset() {
+    local id=$1 name=$2 digest=$3 asset_state=$4
+    touch "$releases/$id.tsv"
+    grep -v "^$name	" "$releases/$id.tsv" > "$releases/$id.tsv.new" || true
+    printf '%s\t%s\t%s\n' "$name" "$digest" "$asset_state" >> "$releases/$id.tsv.new"
+    mv "$releases/$id.tsv.new" "$releases/$id.tsv"
+}
+if [ "${1-}" = api ]; then
+    shift
+    method=GET
+    if [ "${1-}" = --method ]; then
+        method=$2
+        shift 2
+    fi
+    [[ ${1-} =~ ^repos/[^/]+/[^/]+/releases/([0-9]+)$ ]] || unexpected "knows no call gh api $*"
+    id=${BASH_REMATCH[1]}
+    shift
+    if grep -Fxq "$id" "$releases/drafts"; then
+        draft=true
+    elif [ "$(cat "$releases/published" 2> /dev/null)" = "$id" ]; then
+        draft=false
+    else
+        echo "gh: Not Found (HTTP 404)" >&2
+        exit 1
+    fi
+    case "$method $*" in
+        "GET --jq .draft") echo "$draft" ;;
+        "DELETE ")
+            status=$(cat "$state/stub/gh-delete.exit" 2> /dev/null || echo 0)
+            if [ "$status" != 0 ]; then
+                echo "gh: Server Error (HTTP 500)" >&2
+                exit "$status"
+            fi
+            grep -Fxv "$id" "$releases/drafts" > "$releases/drafts.new" || true
+            mv "$releases/drafts.new" "$releases/drafts"
+            if [ "$draft" = false ]; then rm "$releases/published"; fi
+            ;;
+        *) unexpected "knows no call gh api with $method $*" ;;
+    esac
+    exit 0
+fi
 [ "$#" -ge 3 ] && [ "$1" = release ] || unexpected "knows no call gh $*"
 what=$2
 shift 3
 case $what in
+    create)
+        if [ -f "$state/stub/gh-create.err" ]; then
+            cat "$state/stub/gh-create.err" >&2
+            exit 1
+        fi
+        if [ ! -f "$state/stub/gh-create.nodraft" ]; then
+            id=$(cat "$releases/next-id" 2> /dev/null || echo 100)
+            echo "$((id + 1))" > "$releases/next-id"
+            { echo "$id"; cat "$releases/drafts"; } > "$releases/drafts.new"
+            mv "$releases/drafts.new" "$releases/drafts"
+        fi
+        echo "https://github.com/a/b/releases/tag/untagged-0123"
+        ;;
+    view)
+        if [ "$#" -gt 2 ] && [ "$3" = --json ]; then
+            [ "$#" = 6 ] && [ "$5" = --jq ] || unexpected "knows no call gh release view with $*"
+            if [ -f "$state/stub/gh-view.err" ]; then
+                cat "$state/stub/gh-view.err" >&2
+                exit 1
+            fi
+            read -r id draft <<< "$(found)" || true
+            if [ -z "${id-}" ]; then
+                echo "release not found" >&2
+                exit 1
+            fi
+            touch "$releases/$id.tsv"
+            # shellcheck disable=SC2016 # jq's variables stay unexpanded in single quotes.
+            jq -nr --argjson id "$id" --argjson draft "$draft" --rawfile assets "$releases/$id.tsv" \
+                '{databaseId: $id, isDraft: $draft, assets: [$assets | split("\n")[] | select(. != "")
+                    | split("\t") | {name: .[0], digest: (if .[1] == "" then null else .[1] end), state: .[2]}]} | '"$6"
+            exit 0
+        fi
+        ;;
+    upload)
+        id=$(first_draft)
+        [ -n "$id" ] || { echo "release not found" >&2; exit 1; }
+        files=()
+        clobber=0
+        while [ "$#" -gt 0 ]; do
+            case $1 in
+                --repo) shift ;;
+                --clobber) clobber=1 ;;
+                -*) unexpected "knows no option $1 of gh release upload" ;;
+                *) files+=("$1") ;;
+            esac
+            shift
+        done
+        touch "$releases/$id.tsv"
+        if [ "$clobber" = 0 ]; then
+            held=()
+            for file in "${files[@]}"; do
+                if grep -q "^${file##*/}	" "$releases/$id.tsv"; then held+=("${file##*/}"); fi
+            done
+            if [ "${#held[@]}" -gt 0 ]; then
+                echo "asset under the same name already exists: [${held[*]}]" >&2
+                exit 1
+            fi
+        fi
+        count=$(cat "$releases/upload.count" 2> /dev/null || echo 0)
+        count=$((count + 1))
+        echo "$count" > "$releases/upload.count"
+        answer=$(sed -n "${count}p" "$state/stub/gh-upload.answers" 2> /dev/null) || answer=""
+        read -r kind limit <<< "${answer:-ok}" || true
+        index=0
+        for file in "${files[@]}"; do
+            if [ "$kind" != ok ] && [ "$index" -ge "$limit" ]; then
+                if [ "$kind" = limit ]; then
+                    add_asset "$id" "${file##*/}" "" starter
+                    echo "HTTP 403: You have exceeded a secondary rate limit. Please wait a few minutes before you try again." >&2
+                else
+                    echo "HTTP 422: Validation Failed" >&2
+                fi
+                exit 1
+            fi
+            digest=$(sha256sum < "$file")
+            add_asset "$id" "${file##*/}" "sha256:${digest%% *}" uploaded
+            index=$((index + 1))
+        done
+        # K at least the files: all went through, and the answer of the last was the refusal.
+        if [ "$kind" = limit ]; then
+            echo "HTTP 403: You have exceeded a secondary rate limit. Please wait a few minutes before you try again." >&2
+            exit 1
+        elif [ "$kind" = fail ]; then
+            echo "HTTP 422: Validation Failed" >&2
+            exit 1
+        fi
+        ;;
+    edit)
+        [ "$*" = "--repo ${2-} --draft=false --latest" ] || unexpected "knows no call gh release edit with $*"
+        if [ -f "$state/stub/gh-edit.err" ]; then
+            cat "$state/stub/gh-edit.err" >&2
+            exit 1
+        fi
+        id=$(first_draft)
+        [ -n "$id" ] || { echo "release not found" >&2; exit 1; }
+        echo "$id" > "$releases/published"
+        tail -n +2 "$releases/drafts" > "$releases/drafts.new"
+        mv "$releases/drafts.new" "$releases/drafts"
+        if [ -f "$state/stub/gh-edit.lost" ]; then
+            echo "gh: connection reset" >&2
+            exit 1
+        fi
+        ;;
     download)
         folder=""
         patterns=()
@@ -49,7 +228,7 @@ case $what in
             exit 1
         fi
         ;;
-    verify-asset | view) ;;
+    verify-asset) ;;
     verify)
         # gh release verify <tag> --repo <repository> --format json: the attestation
         # stub/gh-verify.json holds, once stub/gh-verify.fails calls have failed, 0 by default.
