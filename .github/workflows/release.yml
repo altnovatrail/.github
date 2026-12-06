@@ -102,9 +102,10 @@ jobs:
       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-24.04
     # The step "Publish to npm" waits for the registry twenty minutes, and three more at most for
-    # the round under way, and the rest of a run takes five and a half at most at the callers: 45
-    # holds both, with room for a slower build.
-    timeout-minutes: 45
+    # the round under way; uploading 280 files in rounds of forty a minute takes seven, and a round
+    # GitHub's secondary limit refuses fourteen more at most; the rest of a run takes five and a
+    # half at most at the callers: 60 holds them, with room for a slower build.
+    timeout-minutes: 60
     # bash with pipefail, as in .github's own release.
     defaults:
       run:
@@ -824,11 +825,19 @@ jobs:
 
       # Every release is marked Latest: its number is the highest so far, and the tip of main may
       # get no release of its own when it changes nothing the release is built from. The notes run
-      # from the release before this one. A refusal of the Releases API is let pass only as
-      # spec's release-refusal decides, as in .github's own release. The recipe runs in a
-      # new copy of the checkout, taken after main is fetched again: the version step's copy has
-      # no new tip, and a fetch there would read a .git/config a container may have changed. No
-      # container has had the checkout, so the new copy's script is the one the tag holds.
+      # from the release before this one. The release is made a draft first, takes its files in
+      # rounds of BATCH, PAUSE seconds apart, and is published once it holds them all: GitHub
+      # refuses a token more than about 80 requests that create content a minute and 500 an hour
+      # with "secondary rate limit", and gh uploads five files at once. A round it refuses so is
+      # tried again three times, after two, four and eight pauses, with only the files whose bytes
+      # the draft does not hold yet. A draft of this version that an earlier run left — a run
+      # cancelled while it uploaded — is deleted first: gh finds a draft by its tag, and of two it
+      # could upload to or publish the other. Any failure deletes the draft the step made, if it
+      # is still one, and a refusal of the Releases API is let pass only as spec's
+      # release-refusal decides, as in .github's own release. The recipe runs in a new copy of
+      # the checkout, taken after main is fetched again: the version step's copy has no new tip,
+      # and a fetch there would read a .git/config a container may have changed. No container has
+      # had the checkout, so the new copy's script is the one the tag holds.
       - id: publish
         name: Publish the release
         if: steps.version.outputs.version != '' && inputs.publish
@@ -836,27 +845,116 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
           PREVIOUS: ${{ steps.version.outputs.previous }}
+          BATCH: "40"
+          PAUSE: "60"
         run: |
-          start=()
-          if [ -n "$PREVIOUS" ]; then start=(--notes-start-tag "$PREVIOUS"); fi
-          if ! gh release create "$VERSION" "$RUNNER_TEMP"/dist/* \
-              --repo "$GITHUB_REPOSITORY" \
-              --target "$TARGET" \
-              --title "$VERSION" \
-              --latest \
-              --generate-notes "${start[@]}" 2> "$RUNNER_TEMP/release-create.err"; then
-              cat "$RUNNER_TEMP/release-create.err" >&2
+          errors="$RUNNER_TEMP/release-create.err"
+          answer="$RUNNER_TEMP/release-answer.err"
+          : > "$errors"
+          id=""
+          # The id of this version's draft, or nothing when it has none; a failure of gh other than
+          # finding no release goes to the errors.
+          draft() {
+              local found
+              if found=$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json databaseId,isDraft \
+                  --jq 'select(.isDraft) | .databaseId' 2> "$answer"); then
+                  printf '%s\n' "$found"
+              elif grep -Fxq 'release not found' "$answer"; then
+                  return 0
+              else
+                  cat "$answer" >> "$errors"
+                  return 1
+              fi
+          }
+          # What failed, then the draft this step made deleted while it is still a draft, then
+          # spec's release-refusal over what the API answered.
+          refused() {
+              cat "$errors" >&2
+              if [ -n "$id" ]; then
+                  state=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${id}" --jq .draft) || state=""
+                  if [ "$state" = true ] && gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${id}" > /dev/null; then
+                      echo "The draft of ${VERSION}, ${id}, is deleted."
+                  elif [ "$state" = false ]; then
+                      echo "::warning::${VERSION} is published all the same, ${id}: a run again verifies it."
+                  else
+                      echo "::warning::The draft of ${VERSION}, ${id}, could not be deleted; the next run of this release deletes it."
+                  fi
+              fi
               git fetch --quiet --no-tags --no-recurse-submodules origin refs/heads/main
               tip=$(git rev-parse FETCH_HEAD)
               cp -a . "$RUNNER_TEMP/checkout-tip"
               if ! (cd "$RUNNER_TEMP/checkout-tip" &&
                   spec/tools/toolchain/toolchain.sh spec release-refusal \
-                      "$TARGET" "$tip" "$RUNNER_TEMP/release-create.err"); then
+                      "$TARGET" "$tip" "$errors"); then
                   exit 1
               fi
               echo "::warning::${TARGET} is no longer the tip of main (${tip}) and adds or modifies its workflow files, and the Releases API refused it; the release of the tip covers it."
               exit 0
+          }
+          # One round of files, tried again while GitHub's secondary limit refuses it.
+          upload() {
+              local tries=0 wait=$PAUSE held file digest
+              local -a pending=("$@") clobber=() left
+              while ! gh release upload "$VERSION" "${pending[@]}" --repo "$GITHUB_REPOSITORY" "${clobber[@]}" 2> "$answer"; do
+                  cat "$answer"
+                  if [ "$tries" = 3 ] || ! grep -Eiq 'secondary rate limit|HTTP 429' "$answer"; then
+                      cat "$answer" >> "$errors"
+                      return 1
+                  fi
+                  tries=$((tries + 1))
+                  wait=$((wait * 2))
+                  echo "GitHub's secondary rate limit refused the upload; it is tried again in ${wait} s."
+                  sleep "$wait"
+                  # A file the draft holds with its bytes is not uploaded again; one it holds by its
+                  # name alone, half uploaded, is replaced.
+                  if ! held=$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json assets \
+                      --jq '.assets[] | select(.state == "uploaded") | .digest' 2> "$answer"); then
+                      cat "$answer" >> "$errors"
+                      return 1
+                  fi
+                  left=()
+                  for file in "${pending[@]}"; do
+                      digest=$(sha256sum < "$file")
+                      if ! grep -Fxq -- "sha256:${digest%% *}" <<< "$held"; then left+=("$file"); fi
+                  done
+                  if [ "${#left[@]}" = 0 ]; then return 0; fi
+                  pending=("${left[@]}")
+                  clobber=(--clobber)
+              done
+          }
+          for pass in 1 2 3; do
+              old=$(draft) || refused
+              if [ -z "$old" ]; then break; fi
+              if [ "$pass" = 3 ]; then
+                  echo "A draft of ${VERSION}, ${old}, is still there after two deletions." >> "$errors"
+                  refused
+              fi
+              echo "::warning::An earlier run left a draft of ${VERSION}, ${old}; it is deleted."
+              gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${old}" > /dev/null 2>> "$errors" || refused
+          done
+          start=()
+          if [ -n "$PREVIOUS" ]; then start=(--notes-start-tag "$PREVIOUS"); fi
+          gh release create "$VERSION" \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft \
+              --target "$TARGET" \
+              --title "$VERSION" \
+              --generate-notes "${start[@]}" > /dev/null 2>> "$errors" || refused
+          id=$(draft) || refused
+          if [ -z "$id" ]; then
+              echo "gh release create made no draft of ${VERSION} that gh release view finds." >> "$errors"
+              refused
           fi
+          files=("$RUNNER_TEMP"/dist/*)
+          uploaded=0
+          for ((first = 0; first < ${#files[@]}; first += BATCH)); do
+              if [ "$first" != 0 ]; then sleep "$PAUSE"; fi
+              round=("${files[@]:first:BATCH}")
+              upload "${round[@]}" || refused
+              uploaded=$((uploaded + ${#round[@]}))
+              echo "${VERSION}: ${uploaded} of ${#files[@]} files uploaded to the draft."
+          done
+          gh release edit "$VERSION" --repo "$GITHUB_REPOSITORY" --draft=false --latest > /dev/null 2>> "$errors" || refused
           echo "published=true" >> "$GITHUB_OUTPUT"
 
       # The release is immutable and attested, and so is every file in it; the attestation may

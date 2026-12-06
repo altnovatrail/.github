@@ -65,10 +65,11 @@ Read 2026-11-24:
 
 ### 3.6. The rate limits of the REST API
 
-Read 2026-11-24, github/docs at the commit e0b0c90 (2026-11-23), `content/rest/using-the-rest-api/rate-limits-for-the-rest-api.md`:
+Read 2026-12-06, github/docs at the commit 6507841 (2026-12-04), `content/rest/using-the-rest-api/rate-limits-for-the-rest-api.md`:
 - `data/reusables/rest-api/primary-rate-limit-github-token-in-actions.md`: "The rate limit for `GITHUB_TOKEN` is 1,000 requests per hour per repository. For requests to resources that belong to a {% data variables.product.prodname_ghe_cloud %} account, the limit is 15,000 requests per hour per repository";
 - the secondary rate limits, `data/reusables/rest-api/secondary-rate-limit-rest-graphql.md`: "No more than 100 concurrent requests are allowed", "No more than 900 points per minute are allowed for REST API endpoints", "No more than 90 seconds of CPU time per 60 seconds of real time is allowed", "In general, no more than 80 content-generating requests per minute and no more than 500 content-generating requests per hour are allowed", and "These secondary rate limits are subject to change without notice";
-- the points: "Most REST API `GET`, `HEAD`, and `OPTIONS` requests" — 1, "Most REST API `POST`, `PATCH`, `PUT`, or `DELETE` requests" — 5, and "Some REST API endpoints have a different point cost that is not shared publicly".
+- the points: "Most REST API `GET`, `HEAD`, and `OPTIONS` requests" — 1, "Most REST API `POST`, `PATCH`, `PUT`, or `DELETE` requests" — 5, and "Some REST API endpoints have a different point cost that is not shared publicly";
+- after the limit: "If you exceed a secondary rate limit, you will receive a `403` or `429` response and an error message that indicates that you exceeded a secondary rate limit", "Otherwise, wait for at least one minute before retrying. If your request continues to fail due to a secondary rate limit, wait for an exponentially increasing amount of time between retries, and throw an error after a specific number of retries."
 
 ## 4. Dependabot
 

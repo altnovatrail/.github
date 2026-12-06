@@ -1304,7 +1304,7 @@ test_publish_a_version_npm_holds_already_publishes_nothing() {
 
 test_publish_waits_twenty_minutes_in_a_job_that_has_the_time() {
     use_workflow release.yml
-    assert_eq "$(wf_raw '.jobs.release["timeout-minutes"]')" 45 "timeout-minutes of the job release"
+    assert_eq "$(wf_raw '.jobs.release["timeout-minutes"]')" 60 "timeout-minutes of the job release"
     # The stand-in cannot move SECONDS, so the cases end at the 120 rounds: the deadline and the
     # line that ends the rounds by it are held here as the step has them.
     local run
@@ -1542,6 +1542,264 @@ test_sign_xargs_that_fails_with_every_file_signed_fails_the_step_by_its_status()
     assert_signed a.txt
     refute_has "$(sign_refusal a.txt)"
     assert_line "::error::xargs, which runs cosign for the files, ended with 125."
+}
+
+# The step for altnovatrail/canvas, releasing v0.1.9 after v0.1.8, or after no release when the
+# second argument is empty, with as many files in dist/ as the first says, f001 and on. The checkout
+# is a repository of the case's own, its commit TARGET, and its origin a bare one beside it whose
+# main is TARGET, or a newer commit with publish_tip_moves; spec's script in it writes down the
+# release-refusal it is asked for, the error file's text too, and ends as
+# RUNNER_TEMP/refusal.exit says, 1 by default: the tip of main is never let pass.
+release_step() {
+    local count=${1:-1} index
+    use_workflow release.yml
+    select_step release id=publish
+    runner_env GITHUB_REPOSITORY altnovatrail/canvas
+    ctx github.token a-stand-in-github-token
+    ctx steps.version.outputs.version v0.1.9
+    ctx steps.version.outputs.previous "${2-v0.1.8}"
+    stub gh
+    stub sleep
+    rm -rf "$step_temp/dist"
+    mkdir -p "$step_temp/dist"
+    for ((index = 1; index <= count; index++)); do
+        printf 'the bytes of f%03d\n' "$index" > "$step_temp/dist/$(printf 'f%03d' "$index")"
+    done
+    git -C "$step_workspace" init -q -b main
+    git -C "$step_workspace" config user.email trial@example.invalid
+    git -C "$step_workspace" config user.name trial
+    mkdir -p "$step_workspace/spec/tools/toolchain"
+    cat > "$step_workspace/spec/tools/toolchain/toolchain.sh" <<'SCRIPT'
+#!/usr/bin/env bash
+printf '%s\n' "$*" > "$RUNNER_TEMP/refusal-call"
+cat "$5" > "$RUNNER_TEMP/refusal-error"
+exit "$(cat "$RUNNER_TEMP/refusal.exit" 2> /dev/null || echo 1)"
+SCRIPT
+    chmod 755 "$step_workspace/spec/tools/toolchain/toolchain.sh"
+    git -C "$step_workspace" add -A
+    git -C "$step_workspace" commit -q -m release
+    release_target=$(git -C "$step_workspace" rev-parse HEAD)
+    set_env TARGET "$release_target"
+    git init -q --bare "$state/origin.git"
+    git -C "$step_workspace" remote add origin "$state/origin.git"
+    git -C "$step_workspace" push -q origin main
+    release_tip=$release_target
+}
+
+publish_tip_moves() {
+    git -C "$step_workspace" commit -q --allow-empty -m newer
+    git -C "$step_workspace" push -q origin main
+    release_tip=$(git -C "$step_workspace" rev-parse HEAD)
+    git -C "$step_workspace" reset -q --hard "$release_target"
+}
+
+# The files f<first>…f<last> as the step names them, in dist/.
+publish_files() {
+    local index
+    for ((index = $1; index <= $2; index++)); do
+        printf '%s/dist/f%03d\n' "$step_temp" "$index"
+    done
+}
+
+# The calls of gh up to the uploads: no draft left, the draft made, and found by its tag.
+assert_draft_made() {
+    local -a start=()
+    if [ -n "${1-}" ]; then start=(--notes-start-tag "$1"); fi
+    assert_call gh 1 release view v0.1.9 --repo altnovatrail/canvas --json databaseId,isDraft --jq 'select(.isDraft) | .databaseId'
+    assert_call gh 2 release create v0.1.9 --repo altnovatrail/canvas --draft --target "$release_target" --title v0.1.9 --generate-notes "${start[@]}"
+    assert_call gh 3 release view v0.1.9 --repo altnovatrail/canvas --json databaseId,isDraft --jq 'select(.isDraft) | .databaseId'
+}
+
+assert_uploaded() {
+    local index=$1 first=$2 last=$3
+    shift 3
+    local -a files
+    mapfile -t files < <(publish_files "$first" "$last")
+    assert_call gh "$index" release upload v0.1.9 "${files[@]}" --repo altnovatrail/canvas "$@"
+}
+
+# What release <id> holds, its files by name and digest, a line each, against the files of dist/.
+assert_release_holds() {
+    local file expected=""
+    for file in "$step_temp"/dist/*; do
+        expected+="${file##*/}	sha256:$(sha256_of "$file")	uploaded"$'\n'
+    done
+    assert_eq "$(sort "$state/run/releases/$1.tsv")" "$(printf '%s' "$expected" | sort)" "what release $1 holds"
+}
+
+# The step's ending after a failure: the draft deleted, main fetched and spec's release-refusal
+# asked about TARGET and the tip, with what the API answered.
+assert_refusal_asked() {
+    assert_eq "$(cat "$state/run/releases/drafts")" "" "the drafts left"
+    assert_eq "$(cat "$step_temp/refusal-call")" "spec release-refusal $release_target $release_tip $step_temp/release-create.err" "the call of release-refusal"
+    assert_eq "$(grep -Fc -- "$1" "$step_temp/refusal-error")" 1 "the errors release-refusal reads"
+    refute_output published
+}
+
+test_publish_uploads_the_files_to_a_draft_in_rounds_a_minute_apart() {
+    release_step 85
+    run_step
+    assert_status 0
+    assert_calls gh 7
+    assert_draft_made v0.1.8
+    assert_uploaded 4 1 40
+    assert_uploaded 5 41 80
+    assert_uploaded 6 81 85
+    assert_call gh 7 release edit v0.1.9 --repo altnovatrail/canvas --draft=false --latest
+    assert_calls sleep 2
+    assert_call sleep 1 60
+    assert_call sleep 2 60
+    assert_line "v0.1.9: 40 of 85 files uploaded to the draft."
+    assert_line "v0.1.9: 85 of 85 files uploaded to the draft."
+    assert_output published true
+    assert_eq "$(cat "$state/run/releases/published")" 100 "the release published"
+    assert_release_holds 100
+    refute_has "::warning::"
+}
+
+test_publish_of_a_first_release_takes_the_notes_from_the_start() {
+    release_step 1 ""
+    run_step
+    assert_status 0
+    assert_draft_made
+    assert_uploaded 4 1 1
+    assert_calls sleep 0
+    assert_output published true
+}
+
+test_publish_deletes_the_drafts_an_earlier_run_left_first() {
+    release_step 2
+    mkdir -p "$state/stub/releases"
+    printf '%s\n' 7 8 > "$state/stub/releases/drafts"
+    run_step
+    assert_status 0
+    assert_line "::warning::An earlier run left a draft of v0.1.9, 7; it is deleted."
+    assert_line "::warning::An earlier run left a draft of v0.1.9, 8; it is deleted."
+    assert_call gh 2 api --method DELETE repos/altnovatrail/canvas/releases/7
+    assert_call gh 4 api --method DELETE repos/altnovatrail/canvas/releases/8
+    assert_call gh 6 release create v0.1.9 --repo altnovatrail/canvas --draft --target "$release_target" --title v0.1.9 --generate-notes --notes-start-tag v0.1.8
+    assert_output published true
+    assert_eq "$(cat "$state/run/releases/published")" 100 "the release published"
+    assert_release_holds 100
+}
+
+test_publish_a_draft_that_outlives_two_deletions_stops_before_a_draft_of_its_own() {
+    release_step 1
+    mkdir -p "$state/stub/releases"
+    printf '%s\n' 7 8 9 > "$state/stub/releases/drafts"
+    run_step
+    assert_status 1
+    assert_calls gh 5
+    assert_line "A draft of v0.1.9, 9, is still there after two deletions."
+    assert_eq "$(cat "$step_temp/refusal-call")" "spec release-refusal $release_target $release_tip $step_temp/release-create.err" "the call of release-refusal"
+    refute_output published
+}
+
+test_publish_tries_a_round_the_secondary_limit_refused_again_with_the_files_it_lacks() {
+    release_step 50
+    printf '%s\n' ok 'limit 3' > "$state/stub/gh-upload.answers"
+    run_step
+    assert_status 0
+    assert_uploaded 4 1 40
+    assert_uploaded 5 41 50
+    assert_line "GitHub's secondary rate limit refused the upload; it is tried again in 120 s."
+    assert_call gh 6 release view v0.1.9 --repo altnovatrail/canvas --json assets --jq '.assets[] | select(.state == "uploaded") | .digest'
+    # f044 is half uploaded, by its name alone: it goes again, over the name.
+    assert_uploaded 7 44 50 --clobber
+    assert_call gh 8 release edit v0.1.9 --repo altnovatrail/canvas --draft=false --latest
+    assert_calls sleep 2
+    assert_call sleep 1 60
+    assert_call sleep 2 120
+    assert_output published true
+    assert_release_holds 100
+}
+
+test_publish_a_round_that_went_through_all_the_same_is_not_uploaded_again() {
+    release_step 3
+    # The secondary limit after all three files: the draft holds them, and nothing is uploaded again.
+    printf '%s\n' 'limit 3' > "$state/stub/gh-upload.answers"
+    run_step
+    assert_status 0
+    assert_calls gh 6
+    assert_call gh 6 release edit v0.1.9 --repo altnovatrail/canvas --draft=false --latest
+    assert_output published true
+    assert_release_holds 100
+}
+
+test_publish_gives_up_on_the_secondary_limit_after_three_tries_more() {
+    release_step 2
+    printf '%s\n' 'limit 0' 'limit 0' 'limit 0' 'limit 0' > "$state/stub/gh-upload.answers"
+    run_step
+    assert_status 1
+    assert_calls sleep 3
+    assert_call sleep 1 120
+    assert_call sleep 2 240
+    assert_call sleep 3 480
+    assert_line "The draft of v0.1.9, 100, is deleted."
+    assert_refusal_asked "HTTP 403: You have exceeded a secondary rate limit."
+    refute_has "release edit"
+}
+
+test_publish_another_refusal_of_an_upload_is_not_tried_again() {
+    release_step 2
+    printf '%s\n' 'fail 1' > "$state/stub/gh-upload.answers"
+    run_step
+    assert_status 1
+    assert_calls sleep 0
+    assert_line "The draft of v0.1.9, 100, is deleted."
+    assert_refusal_asked "HTTP 422: Validation Failed"
+}
+
+test_publish_a_refusal_release_refusal_lets_pass_ends_the_step_well() {
+    release_step 2
+    publish_tip_moves
+    echo "HTTP 403: Resource not accessible by integration (https://docs.github.com/rest/releases/releases#update-a-release)" > "$state/stub/gh-edit.err"
+    echo 0 > "$step_temp/refusal.exit"
+    run_step
+    assert_status 0
+    assert_line "The draft of v0.1.9, 100, is deleted."
+    assert_line "::warning::${release_target} is no longer the tip of main (${release_tip}) and adds or modifies its workflow files, and the Releases API refused it; the release of the tip covers it."
+    assert_refusal_asked "HTTP 403: Resource not accessible by integration"
+}
+
+test_publish_a_failed_create_leaves_no_draft_to_delete() {
+    release_step 1
+    echo "HTTP 404: Not Found" > "$state/stub/gh-create.err"
+    run_step
+    assert_status 1
+    assert_calls gh 2
+    refute_has "is deleted"
+    assert_refusal_asked "HTTP 404: Not Found"
+}
+
+test_publish_a_create_that_makes_no_draft_gh_finds_stops_the_step() {
+    release_step 1
+    : > "$state/stub/gh-create.nodraft"
+    run_step
+    assert_status 1
+    assert_calls gh 3
+    assert_refusal_asked "gh release create made no draft of v0.1.9 that gh release view finds."
+}
+
+test_publish_a_draft_it_cannot_delete_is_named() {
+    release_step 1
+    printf '%s\n' 'fail 0' > "$state/stub/gh-upload.answers"
+    echo 1 > "$state/stub/gh-delete.exit"
+    run_step
+    assert_status 1
+    assert_line "::warning::The draft of v0.1.9, 100, could not be deleted; the next run of this release deletes it."
+    assert_eq "$(cat "$state/run/releases/drafts")" 100 "the drafts left"
+    refute_output published
+}
+
+test_publish_a_release_published_though_gh_failed_is_left_to_the_run_again() {
+    release_step 1
+    : > "$state/stub/gh-edit.lost"
+    run_step
+    assert_status 1
+    assert_line "::warning::v0.1.9 is published all the same, 100: a run again verifies it."
+    assert_eq "$(cat "$state/run/releases/published")" 100 "the release published"
+    refute_output published
 }
 
 # The step for altnovatrail/canvas, after v0.1.9 came out with the files given in dist/.
