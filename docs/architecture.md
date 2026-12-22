@@ -155,6 +155,8 @@ SonarCloud is not a workflow: the analysis is automatic, and its check is set by
 
 Every repository of a component has the same files; they differ only in the inputs of CodeQL — `languages` and `paths-ignore` —, in what the kind of the repository adds: for the kind go, job "Go" and the ecosystem `gomod`, for the kind typescript, job "TypeScript" and the ecosystem `npm` —, and in their own jobs. A file pins a shared workflow by the SHA of a release of `.github`, with its tag in a comment on the same line, and Dependabot raises both. The texts below are ready to copy, with the latest release in place of `<sha> # <version>`: its tag is named by `gh release view -R altnovatrail/.github --json tagName --jq .tagName`, and its commit by `git ls-remote https://github.com/altnovatrail/.github refs/tags/<tag>`. How `spec` and `.github` differ comes after them; no check of this repository reads these texts.
 
+#### The files of every repository
+
 `.github/workflows/ci.yml` — on a pull request and a push to `main`; beside the three shared ones go the repository's own jobs. Job `documents` requires `.devcontainer/Dockerfile` with the `toolchain` stage and the submodule `spec/` at a tag with the recipe `docs-check-repo`:
 
 ```yaml
@@ -284,6 +286,8 @@ Dependabot raises the references to `.github`, the pause holds them, and DCO acc
 sonar.exclusions=spec/**
 ```
 
+#### Go
+
 A repository in Go adds to `ci.yml` the job "Go", which calls the shared `go.yml`:
 
 ```yaml
@@ -320,6 +324,8 @@ And to `dependabot.yml` — the ecosystem `gomod`, with the same pause. Dependab
     cooldown:
       default-days: 3
 ```
+
+#### TypeScript
 
 A repository in TypeScript adds to `ci.yml` the job "TypeScript", which calls the shared `typescript.yml`. Its `ci-licenses` checks the lock file by `spec`'s recipe `licenses-check-repo`, which job `licenses` takes from the submodule. What is needed of the recipes, `.npmrc` and the `toolchain` stage is in the table of the shared workflows.
 
@@ -373,6 +379,8 @@ With tests in Vitest and with `@types/node`, two more additions go to the entry,
         update-types: ["version-update:semver-major"]
 ```
 
+#### The coverage
+
 **Coverage.** A repository with the job "Go" or "TypeScript" sends the coverage of its tests to Codecov from the wrapper. Its `ci-test` writes the report — for Go the profile `coverage/go.out`, for TypeScript lcov `coverage/lcov.info` —, and `.gitignore` keeps `coverage/` out. The Codecov app is installed for the organization on all repositories (sources 10.3), so it needs no setup. `.github/codecov.yml` follows the `codecov.yml` of `spec`: a threshold of 90% for the changed lines, and a comment only when the coverage changes. A Go profile names a file by its import path, which for NovaTrail's modules is `github.com/altnovatrail/<repository>`, and Codecov cuts it down to the path in the repository by itself, by a default rule (sources 10.3; measurements 4.1). So the file has no `fixes` of its own:
 
 ```yaml
@@ -403,9 +411,13 @@ The caller creates no artifacts `go-coverage` and `typescript-coverage` of its o
 
 A repository with releases adds `.github/workflows/release.yml`, whose text and lists of `paths` are at the end of the design.
 
+#### The ruleset of `main`
+
 The merge in the ruleset of `main` is held by the checks of the column "Check in the ruleset" of the table of the shared workflows — for a repository on Go, also the four checks "Go / …" —, and by the repository's own jobs, with `integration_id` 15368 for the checks of GitHub Actions and 12526 for SonarCloud, as at `spec` and `.github`: without it a required check would be closed by a status of the same name from anyone who has write access ([github/docs](https://github.com/github/docs/blob/e0b0c90/content/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets.md)). The merge is held by the findings of CodeQL too — by the rule `code_scanning` —, and a pull request goes into `main` only by a merge commit, in every repository.
 - The rule is set after the first analysis of CodeQL on `main`: it needs results on the branch that the pull request changes too ([github/docs](https://github.com/github/docs/blob/e0b0c90/src/rest/data/fpt-2022-11-28/repos.json), the rule `code_scanning`).
 - The repository's setting `allow_merge_commit` is not turned off: if a repository has turned off a method that the ruleset requires, the merge does not go through at all ([github/docs](https://github.com/github/docs/blob/e0b0c90/content/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets.md)).
+
+#### How `spec` and `.github` differ
 
 Differences:
 - `spec` has no job `documents` in its `ci.yml` — beside it is its own job "Documents and tools", and the job "Go" with the shared `go.yml` —, its `codeql.yml` has `with: languages: javascript-typescript go` for `tools/` and its Go modules and `paths-ignore: draft/**` for the prototype, and its ruleset has "Documents and tools" in place of "Documents / docs-check-repo", and also "CodeQL / analyze (javascript-typescript)" and "CodeQL / analyze (go)". `spec` has `.sonarcloud.properties` and `dependabot.yml` of its own — the exclusions of the tests and the drafts, npm in `/tools` —, and they are not replaced: it needs no exclusion `spec/**`, as it has no submodule;
@@ -537,9 +549,13 @@ jobs:
         .github/workflows/release.yml
 ```
 
+#### Before the first release
+
 Before a repository's first release, immutable releases are turned on for it (`PUT repos/altnovatrail/<repository>/immutable-releases`) and a ruleset of the tags `v*` is set: `update`, `deletion` and `non_fast_forward`, with no bypass, as the ruleset 25452244 of `.github`. Without them the check of the signature cannot rely on the tag: that is its condition. Both are the author's steps outside the repository.
 
 An edit of `RELEASE_LINE` gives a release by itself: the caller's `release.yml` is in the list. Edits that may leave the output unchanged give a release too: the tools of the `devcontainer` stage in the Dockerfile, a raise of the reference to the shared `release.yml`, and a new base image — the `toolchain` stage is built in it. The raise of the reference and the image come as pull requests of Dependabot, once a week, and the image also without the pause.
+
+#### A package on npm
 
 A repository with a UI package adds the line `npm-package: "@altnovatrail/<name>"` to `with:`. Then the same archive that is signed in the release, `<scope>-<name>-<X.Y.Z>.tgz`, as `npm pack` names it, goes to npm by trusted publishing. The author's steps outside the repository, in the task of the repository that releases the package:
 1. the first release comes out without `npm-package`: a trusted publisher is set up only for a package that is already in the registry;
@@ -549,11 +565,15 @@ A repository with a UI package adds the line `npm-package: "@altnovatrail/<name>
 
 If npm refuses when the GitHub release has already come out, the run is rerun: the rerun takes the archive from the release, checks the attestation, and the signature by the recipe `release-verify` of `spec`, and publishes it. The button does the same if the released commit is still the tip of `main`. Otherwise the author publishes the same checked file by hand: the next release does not publish the old version. A number that npm has already given out — unpublished, or with another archive — npm will never take. The run then fails before the release and says to raise `RELEASE_LINE`: every release of the line would take the same number. A package unpublished whole takes no new versions for 24 hours, and then its next version is published by hand, like the first, and the trusted publisher is set again if it is gone: whether it outlives the package, npm's documentation does not say. The package's `package.json` has `repository` as an object with the repository's url, and no `private`, `publishConfig` or `tag` of its own: otherwise the run stops even before the release and names the reason.
 
+#### The previous release's file
+
 A repository whose release is built on a file of the previous release — `modules` with its cumulative index — adds the line `previous-file: module-index.json` to `with:`. Then:
 - the recipe takes two parameters, `release-files version previous:`. As the second it gets the path `/previous/module-index.json` to the file of the newest release, checked before the build — read-only —, and the first release gets an empty string. An empty string is what means "there is no previous", and the recipe tells the build so explicitly. The recipe and the input change together: just, given two arguments for a recipe with one parameter, answers "justfile does not contain recipe …" with the second argument — empty on the first release, `/previous/module-index.json` on the next ones —, and given one for a recipe with two, "got 1 positional argument but takes 2" (measurements 5.1). The run then stops before the release;
 - among the files of `dist/` is a file of the same name: the next release will take it from this one, and without it the run will stop before the release;
 - the input can be set from the repository's first release too. If it is added later, the file must already be in the newest release, signed by the shared release v0.1.7 or newer: otherwise `release-verify` will not let it in, and the run will stop before the build;
 - a run that failed to read Sigstore, GitHub or the npm registry is rerun: the recipe then refuses, and there is no release yet.
+
+#### The `paths` of the kind typescript
 
 The list of the kind typescript is for a repository whose output is an npm package built by the TypeScript compiler, as at `canvas`. Where a caller's list diverges from it, the template is right. The caller's `with:` holds the names of its own build files — below, those of `canvas`:
 
@@ -581,6 +601,8 @@ The list of the kind typescript is for a repository whose output is an npm packa
 - `.devcontainer/Dockerfile` — whole, as for the kind go: its `toolchain` stage holds Node and npm, with which the recipe `release-files` packs the archive.
 - `justfile` with the recipe `release-files`, and `release.yml` itself, as for the kind go.
 - The differences from the kind go are only the sources and the build files. A file that the archive takes from outside the list, the caller adds itself: the list holds what the consumer will get.
+
+#### The `paths` of the kind modules
 
 The list of the kind modules is for a repository whose output is module packages and their index; the architecture and the log of `modules` take it from here. Where a caller's list diverges from it, the template is right. In the caller's `with:`:
 
