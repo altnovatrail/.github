@@ -27,6 +27,10 @@ updates:
     cooldown:
       default-days: 3
     groups:
+      # The three actions of github/codeql-action come out in one release and move in one pull
+      # request: init and analyze of a run must be of one version.
+      codeql:
+        patterns: ["github/codeql-action/*"]
       actions:
         group-by: dependency-name
 
