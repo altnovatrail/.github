@@ -162,7 +162,7 @@ jobs:
                   echo "::warning::The file of the ${stage} stage does not load as the image novatrail-toolchain: the image is built from the Dockerfile. A file from the cache does so on every run until its entry is deleted (gh cache delete) or the Dockerfile changes."
                   rm -f -- "$tar"
               fi
-              docker build --target "$stage" --tag novatrail-toolchain - < .devcontainer/Dockerfile
+              docker build --target "$stage" --tag novatrail-toolchain - < "${DOCKERFILE:-.devcontainer/Dockerfile}"
               # Only a job that saves writes the file. A file that came has its entry or its artifact
               # already, which no save replaces.
               if [ "$SAVE" = true ] && [ "$restored" = false ] && ! docker save --output "$tar" novatrail-toolchain; then
@@ -295,7 +295,7 @@ jobs:
                   echo "::warning::The file of the ${stage} stage does not load as the image novatrail-toolchain: the image is built from the Dockerfile. A file from the cache does so on every run until its entry is deleted (gh cache delete) or the Dockerfile changes."
                   rm -f -- "$tar"
               fi
-              docker build --target "$stage" --tag novatrail-toolchain - < .devcontainer/Dockerfile
+              docker build --target "$stage" --tag novatrail-toolchain - < "${DOCKERFILE:-.devcontainer/Dockerfile}"
               # Only a job that saves writes the file. A file that came has its entry or its artifact
               # already, which no save replaces.
               if [ "$SAVE" = true ] && [ "$restored" = false ] && ! docker save --output "$tar" novatrail-toolchain; then
@@ -490,8 +490,8 @@ jobs:
   # amd64 runs no amd64 build and none for 386, and runs its own build with cpu.all=off. Each target
   # is a job of the matrix, so that they run at once, and the job targets after them is the one
   # check of the caller's ruleset. The script is one for the matrix and arm64: it runs the
-  # targets TARGETS names, in order, in one container on stdin, so that arm64's three keep one
-  # build cache.
+  # targets TARGETS names, at once, in one container on stdin, so that arm64's three keep one
+  # build cache and take one runner.
   target:
     # GitHub adds the target to the name, "Go / target (amd64-v3)": none of these is a check of the
     # ruleset, "Go / targets" is. A name with the matrix in it would be shown unexpanded on every
@@ -555,7 +555,7 @@ jobs:
                   echo "::warning::The file of the ${stage} stage does not load as the image novatrail-toolchain: the image is built from the Dockerfile. A file from the cache does so on every run until its entry is deleted (gh cache delete) or the Dockerfile changes."
                   rm -f -- "$tar"
               fi
-              docker build --target "$stage" --tag novatrail-toolchain - < .devcontainer/Dockerfile
+              docker build --target "$stage" --tag novatrail-toolchain - < "${DOCKERFILE:-.devcontainer/Dockerfile}"
               # Only a job that saves writes the file. A file that came has its entry or its artifact
               # already, which no save replaces.
               if [ "$SAVE" = true ] && [ "$restored" = false ] && ! docker save --output "$tar" novatrail-toolchain; then
@@ -624,7 +624,7 @@ jobs:
           rm -rf -- "$cache"
           mkdir -p -- "$cache/mod" "$cache/build" "$cache/lint"
 
-      # TARGETS names the targets, in the order they run; the first that fails stops the script.
+      # TARGETS names the targets; several run at once, and each reports before the script fails.
       # cpu-off is the host's own build with cpu.all=off, at GOAMD64 v1 on amd64; amd64-v3 and 386
       # run on an amd64 host alone.
       - name: Tests on the targets
@@ -643,7 +643,8 @@ jobs:
               exit 1
           fi
           host=$(go env GOHOSTARCH)
-          for target in "${targets[@]}"; do
+          tests() {
+              local target=$1 wasi
               case $target in
                   amd64-v3 | 386)
                       if [ "$host" != amd64 ]; then
@@ -685,7 +686,32 @@ jobs:
                       exit 1
                       ;;
               esac
+          }
+          # One target writes straight to the log. Several run at once, each in the background with its
+          # output in a file of its own, printed whole in their order: a wasm build runs its tests on
+          # one thread, so one target after the other leaves most of a runner's processors idle. Each
+          # stops at 25 minutes, inside its job's limit, or what the others wrote would never be printed.
+          if [ "${#targets[@]}" = 1 ]; then
+              tests "${targets[0]}"
+              exit
+          fi
+          export -f run tests
+          export host
+          logs="$(mktemp -d)"
+          pids=()
+          for i in "${!targets[@]}"; do
+              timeout 1500 bash -euo pipefail -c 'tests "$1"' bash "${targets[$i]}" > "$logs/$i" 2>&1 &
+              pids+=("$!")
           done
+          status=0
+          for i in "${!targets[@]}"; do
+              code=0
+              wait "${pids[$i]}" || code=$?
+              cat -- "$logs/$i" >&2
+              if [ "$code" = 124 ]; then echo "targets: ${targets[$i]}: did not end in 25 minutes" >&2; fi
+              if [ "$code" != 0 ]; then status=1; fi
+          done
+          exit "$status"
           SCRIPT
 
       # The Go caches into the cache, as in the job check.
@@ -780,7 +806,7 @@ jobs:
                   echo "::warning::The file of the ${stage} stage does not load as the image novatrail-toolchain: the image is built from the Dockerfile. A file from the cache does so on every run until its entry is deleted (gh cache delete) or the Dockerfile changes."
                   rm -f -- "$tar"
               fi
-              docker build --target "$stage" --tag novatrail-toolchain - < .devcontainer/Dockerfile
+              docker build --target "$stage" --tag novatrail-toolchain - < "${DOCKERFILE:-.devcontainer/Dockerfile}"
               # Only a job that saves writes the file. A file that came has its entry or its artifact
               # already, which no save replaces.
               if [ "$SAVE" = true ] && [ "$restored" = false ] && ! docker save --output "$tar" novatrail-toolchain; then
@@ -957,8 +983,7 @@ jobs:
     name: arm64
     if: inputs.same-bits
     runs-on: ubuntu-24.04-arm
-    # ci-test, which check gives 20 minutes, then three targets one after the other, where a job of
-    # target gets 30 minutes for one.
+    # ci-test, which check gives 20 minutes, then three targets at once, each stopped at 25.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -984,7 +1009,7 @@ jobs:
               --volume "$PWD:/work" --volume "$RUNNER_TEMP/go-cache:/go-cache" --workdir /work \
               novatrail-toolchain just ci-test
 
-      # TARGETS names the targets, in the order they run; the first that fails stops the script.
+      # TARGETS names the targets; several run at once, and each reports before the script fails.
       # cpu-off is the host's own build with cpu.all=off, at GOAMD64 v1 on amd64; amd64-v3 and 386
       # run on an amd64 host alone.
       - name: Tests on the targets
@@ -1003,7 +1028,8 @@ jobs:
               exit 1
           fi
           host=$(go env GOHOSTARCH)
-          for target in "${targets[@]}"; do
+          tests() {
+              local target=$1 wasi
               case $target in
                   amd64-v3 | 386)
                       if [ "$host" != amd64 ]; then
@@ -1045,7 +1071,32 @@ jobs:
                       exit 1
                       ;;
               esac
+          }
+          # One target writes straight to the log. Several run at once, each in the background with its
+          # output in a file of its own, printed whole in their order: a wasm build runs its tests on
+          # one thread, so one target after the other leaves most of a runner's processors idle. Each
+          # stops at 25 minutes, inside its job's limit, or what the others wrote would never be printed.
+          if [ "${#targets[@]}" = 1 ]; then
+              tests "${targets[0]}"
+              exit
+          fi
+          export -f run tests
+          export host
+          logs="$(mktemp -d)"
+          pids=()
+          for i in "${!targets[@]}"; do
+              timeout 1500 bash -euo pipefail -c 'tests "$1"' bash "${targets[$i]}" > "$logs/$i" 2>&1 &
+              pids+=("$!")
           done
+          status=0
+          for i in "${!targets[@]}"; do
+              code=0
+              wait "${pids[$i]}" || code=$?
+              cat -- "$logs/$i" >&2
+              if [ "$code" = 124 ]; then echo "targets: ${targets[$i]}: did not end in 25 minutes" >&2; fi
+              if [ "$code" != 0 ]; then status=1; fi
+          done
+          exit "$status"
           SCRIPT
 
       # The Go caches into the cache by the same action, as in the job check: only a push to main,
@@ -1127,7 +1178,7 @@ jobs:
                   echo "::warning::The file of the ${stage} stage does not load as the image novatrail-toolchain: the image is built from the Dockerfile. A file from the cache does so on every run until its entry is deleted (gh cache delete) or the Dockerfile changes."
                   rm -f -- "$tar"
               fi
-              docker build --target "$stage" --tag novatrail-toolchain - < .devcontainer/Dockerfile
+              docker build --target "$stage" --tag novatrail-toolchain - < "${DOCKERFILE:-.devcontainer/Dockerfile}"
               # Only a job that saves writes the file. A file that came has its entry or its artifact
               # already, which no save replaces.
               if [ "$SAVE" = true ] && [ "$restored" = false ] && ! docker save --output "$tar" novatrail-toolchain; then

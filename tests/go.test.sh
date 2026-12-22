@@ -140,6 +140,7 @@ toolchain_step() {
     case $1 in
         toolchain) set_env STAGES "toolchain " ;;
         check) ctx steps.stage.outputs.stage toolchain ;;
+        action) ctx inputs.dockerfile .devcontainer/Dockerfile ;;
     esac
     mkdir -p "$step_workspace/.devcontainer"
     printf 'FROM scratch AS toolchain-core\nFROM toolchain-core AS toolchain\nRUN true\n' > "$step_workspace/.devcontainer/Dockerfile"
@@ -501,6 +502,9 @@ test_go_arm64_takes_the_toolchain_stage_and_the_go_caches_by_the_composite_actio
         "the steps of arm64"
 }
 
+# The Dockerfile as go.yml's keys name it; the action's name it by its input.
+default_dockerfile="'.devcontainer/Dockerfile'"
+
 # The composite action's steps, read as text: the check of its inputs, then those of go.yml's jobs,
 # each under the input save — the image, then the Go caches by the check the input names, and the
 # key they were asked by, without it; with it, that key and the save by it, on a push to main and
@@ -508,29 +512,38 @@ test_go_arm64_takes_the_toolchain_stage_and_the_go_caches_by_the_composite_actio
 test_go_composite_action_takes_the_toolchain_stage_and_the_go_caches_as_go_yml_does() {
     local restore image save go_restore go_caches go_key go_to_save go_save
     local before="inputs.save != 'true'" after="inputs.save == 'true'" shell="bash -e {0}"
-    restore=$(jq -c --arg if "$before" '{name, id, if: $if, uses, with}' <<< "$toolchain_restore")
-    image=$(jq -nc --arg if "$before" --arg shell "$shell" --arg save "\${{ $on_main }}" '{name: "Toolchain image", if: $if, shell: $shell, env: {SAVE: $save, STAGES: "toolchain"}}')
-    save=$(jq -c --arg if "$before && steps.toolchain.outputs.cache-hit != 'true' && $on_main" '.if = $if' <<< "$toolchain_save")
-    go_restore=$(jq -c --arg if "$before" '{name, id, if: $if, uses, with}' <<< "${go_cache_restore//<check>/\$\{\{ inputs.check \}\}}")
-    go_caches=$(jq -nc --arg if "$before" --arg shell "$shell" '{name: "Go caches", if: $if, shell: $shell, env: {RESTORED: "${{ steps.go-cache.outputs.cache-matched-key }}", KEY: "${{ steps.go-cache.outputs.cache-primary-key }}"}}')
-    go_key=$(jq -nc --arg if "$before" --arg shell "$shell" '{name: "Go caches key", if: $if, shell: $shell, env: {KEY: "${{ steps.go-cache.outputs.cache-primary-key }}", HIT: "${{ steps.go-cache.outputs.cache-hit }}"}}')
+    # The image alone where no check is named, and no save of it where the input says so.
+    local caches="$before && inputs.check != ''" saves="inputs.save-image == 'true'"
+    restore=$(jq -c --arg if "$before" '{name, id, if: $if, uses, with}' <<< "${toolchain_restore//"$default_dockerfile"/inputs.dockerfile}")
+    image=$(jq -nc --arg if "$before" --arg shell "$shell" --arg save "\${{ $saves && $on_main }}" '{name: "Toolchain image", if: $if, shell: $shell, env: {DOCKERFILE: "${{ inputs.dockerfile }}", SAVE: $save, STAGES: "toolchain"}}')
+    save=$(jq -c --arg if "$before && $saves && steps.toolchain.outputs.cache-hit != 'true' && $on_main" '.if = $if' <<< "$toolchain_save")
+    go_restore=${go_cache_restore//<check>/\$\{\{ inputs.check \}\}}
+    go_restore=$(jq -c --arg if "$caches" '{name, id, if: $if, uses, with}' <<< "${go_restore//"$default_dockerfile"/inputs.dockerfile}")
+    go_caches=$(jq -nc --arg if "$caches" --arg shell "$shell" '{name: "Go caches", if: $if, shell: $shell, env: {RESTORED: "${{ steps.go-cache.outputs.cache-matched-key }}", KEY: "${{ steps.go-cache.outputs.cache-primary-key }}"}}')
+    go_key=$(jq -nc --arg if "$caches" --arg shell "$shell" '{name: "Go caches key", if: $if, shell: $shell, env: {KEY: "${{ steps.go-cache.outputs.cache-primary-key }}", HIT: "${{ steps.go-cache.outputs.cache-hit }}"}}')
     go_to_save=$(jq -nc --arg if "$after" --arg shell "$shell" '{name: "Go caches to save", id: "go-cache-key", if: $if, shell: $shell}')
     go_save=$(jq -c --arg if "$after && steps.go-cache-key.outputs.key != '' && $on_main" '.if = $if | .with.key = "${{ steps.go-cache-key.outputs.key }}"' <<< "$go_cache_save")
     use_action toolchain
     assert_eq "$(wf '.runs.using')" '"composite"' "the kind of the action"
-    assert_eq "$(wf '.inputs | map_values(del(.description))')" '{"check":{"required":true},"save":{"required":false,"default":"false"}}' "the inputs"
+    assert_eq "$(wf '.inputs | map_values(del(.description))')" '{"check":{"required":false,"default":""},"dockerfile":{"required":false,"default":".devcontainer/Dockerfile"},"save-image":{"required":false,"default":"true"},"save":{"required":false,"default":"false"}}' "the inputs"
     assert_eq "$(toolchain_steps_of action | jq -c 'map(if .run then del(.run) else . end)')" \
-        "[{\"name\":\"Inputs\",\"shell\":\"$shell\",\"env\":{\"CHECK\":\"\${{ inputs.check }}\",\"SAVE\":\"\${{ inputs.save }}\"}},$restore,$image,$save,$go_restore,$go_caches,$go_key,$go_to_save,$go_save]" \
+        "[{\"name\":\"Inputs\",\"shell\":\"$shell\",\"env\":{\"CHECK\":\"\${{ inputs.check }}\",\"DOCKERFILE\":\"\${{ inputs.dockerfile }}\",\"SAVE\":\"\${{ inputs.save }}\",\"SAVE_IMAGE\":\"\${{ inputs.save-image }}\"}},$restore,$image,$save,$go_restore,$go_caches,$go_key,$go_to_save,$go_save]" \
         "the steps of the action"
 }
 
 # The step "Inputs" of the composite action with these inputs; a third word leaves the key of a
-# call before it in RUNNER_TEMP.
+# call before it in RUNNER_TEMP. The Dockerfile is the default one, there, and the image is saved;
+# a case that asks otherwise gives inputs.dockerfile or inputs.save-image after it.
 action_inputs_step() {
     use_action toolchain
     select_step action name=Inputs
     ctx inputs.check "$1"
     ctx inputs.save "$2"
+    ctx inputs.dockerfile .devcontainer/Dockerfile
+    ctx inputs.save-image true
+    mkdir -p "$step_workspace/.devcontainer" "$step_workspace/sim/.devcontainer"
+    : > "$step_workspace/.devcontainer/Dockerfile"
+    : > "$step_workspace/sim/.devcontainer/Dockerfile"
     if [ "$#" -gt 2 ]; then printf 'go-key\nfalse\n' > "$step_temp/novatrail-go-cache.key"; fi
 }
 
@@ -552,16 +565,72 @@ test_go_composite_action_refuses_another_save_a_check_no_key_holds_and_a_second_
     run_step
     assert_status 1
     assert_line '::error::save is "yes", not true or false.'
-    for check in "" "a,b" "a b" 'a$b'; do
+    for check in "a,b" "a b" 'a$b'; do
         action_inputs_step "$check" false
         run_step
         assert_status 1
         assert_line "::error::check is \"${check}\", not a word of letters, digits, ., _ and -, which names the job in the key of its Go caches."
     done
+    # The save is of the Go caches, which a call without a check never took.
+    action_inputs_step "" true more
+    run_step
+    assert_status 1
+    assert_line '::error::check is "", not a word of letters, digits, ., _ and -, which names the job in the key of its Go caches.'
     action_inputs_step binaries false more
     run_step
     assert_status 1
     assert_line '::error::The job has taken the Go caches by this action already: call it once before the work, and once after it with save: "true".'
+}
+
+# A Dockerfile elsewhere in the workspace, as sim's beside its caller's in the gate, and a job that
+# needs the image alone, which may come after one that took the Go caches.
+test_go_composite_action_takes_another_dockerfile_and_the_image_alone() {
+    local save
+    action_inputs_step binaries false
+    ctx inputs.dockerfile sim/.devcontainer/Dockerfile
+    run_step
+    assert_status 0
+    for save in true false; do
+        action_inputs_step "" false more
+        ctx inputs.save-image "$save"
+        run_step
+        assert_status 0
+        assert_line "No check is named: the image alone, without the Go caches."
+    done
+    toolchain_step action
+    ctx inputs.dockerfile sim/.devcontainer/Dockerfile
+    rm -r -- "$step_workspace/.devcontainer"
+    echo "FROM sim" > "$step_workspace/sim/.devcontainer/Dockerfile"
+    set_env SAVE false
+    run_step
+    assert_status 0
+    assert_calls docker 1
+    assert_eq "$(cat "$(harness_call docker 1).stdin")" "FROM sim" "the Dockerfile the image is built from"
+}
+
+# hashFiles gives nothing for a file that is not there or lies outside the workspace, and the key of
+# the image would then be one for every such Dockerfile.
+test_go_composite_action_refuses_a_dockerfile_outside_the_workspace_and_another_save_image() {
+    local dockerfile
+    for dockerfile in "" /etc/hosts ../Dockerfile sim/../../Dockerfile '**/Dockerfile' '!a' "a b"; do
+        action_inputs_step "" false
+        ctx inputs.dockerfile "$dockerfile"
+        run_step
+        assert_status 1
+        assert_line "::error::dockerfile is \"${dockerfile}\", not a path from the root of the workspace in letters, digits, ., _, - and /."
+    done
+    for dockerfile in lm/.devcontainer/Dockerfile sim; do
+        action_inputs_step "" false
+        ctx inputs.dockerfile "$dockerfile"
+        run_step
+        assert_status 1
+        assert_line "::error::There is no ${dockerfile} in the workspace: check out the tree that holds it before this action."
+    done
+    action_inputs_step binaries false
+    ctx inputs.save-image yes
+    run_step
+    assert_status 1
+    assert_line '::error::save-image is "yes", not true or false.'
 }
 
 # The key of the restore, and whether it hit — none on a miss, as actions/cache/restore leaves it —,
@@ -1004,7 +1073,17 @@ test_go_target_runs_the_tests_of_its_own_target_alone() {
     done
 }
 
-# arm64 runs the same script on the targets of its host, one after the other.
+# The n-th call of go with this word among its build variables, by its index: arm64 runs its targets
+# at once, so their calls come in any order.
+target_call() {
+    local index=0 call
+    while IFS= read -r call; do
+        index=$((index + 1))
+        if grep -Fxq -- "$1" "$call.env"; then echo "$index"; fi
+    done < <(harness_calls go) | sed -n "$2p"
+}
+
+# arm64 runs the same script on the targets of its host, at once, and prints each whole, in order.
 test_go_arm64_runs_its_own_build_with_cpu_all_off_js_wasm_and_wasip1() {
     run_same_bits_step arm64 'Tests on the targets'
     echo arm64 > "$state/stub/go.hostarch"
@@ -1013,16 +1092,42 @@ test_go_arm64_runs_its_own_build_with_cpu_all_off_js_wasm_and_wasip1() {
     assert_script_status 0
     assert_calls go 6
     assert_call go 1 env GOHOSTARCH
-    assert_call go 2 test -count=1 ./...
-    assert_call_record go 2 env "GOOS unset" "GOARCH unset" "GOAMD64 unset" "GODEBUG=cpu.all=off"
-    assert_call go 3 env GOROOT
-    assert_call go 4 test -count=1 -exec=/usr/local/go/lib/wasm/go_js_wasm_exec ./...
-    wasi_executor 5
-    assert_call go 5 test -count=1 "-exec=node --stack-size=8192 --disable-warning=ExperimentalWarning $executor" ./...
-    assert_call_record go 5 env "GOOS=wasip1" "GOARCH=wasm" "GOAMD64 unset" "GODEBUG unset"
-    assert_call go 6 vet ./...
-    refute_script_has "GOAMD64="
-    refute_script_has "GOARCH=386"
+    assert_call go "$(target_call GODEBUG=cpu.all=off 1)" test -count=1 ./...
+    assert_call_record go "$(target_call GODEBUG=cpu.all=off 1)" env "GOOS unset" "GOARCH unset" "GOAMD64 unset" "GODEBUG=cpu.all=off"
+    assert_call go "$(target_call GOOS=js 1)" test -count=1 -exec=/usr/local/go/lib/wasm/go_js_wasm_exec ./...
+    wasi_executor "$(target_call GOOS=wasip1 1)"
+    assert_call go "$(target_call GOOS=wasip1 1)" test -count=1 "-exec=node --stack-size=8192 --disable-warning=ExperimentalWarning $executor" ./...
+    assert_call_record go "$(target_call GOOS=wasip1 1)" env "GOOS=wasip1" "GOARCH=wasm" "GOAMD64 unset" "GODEBUG unset"
+    assert_call go "$(target_call GOOS=wasip1 2)" vet ./...
+    assert_eq "$(cat "$state/script.out")" "$(printf '%s\n' "== GODEBUG=cpu.all=off go test -count=1 ./..." \
+        "== GOOS=js GOARCH=wasm go test -count=1 -exec=/usr/local/go/lib/wasm/go_js_wasm_exec ./..." \
+        "== GOOS=wasip1 GOARCH=wasm go test -count=1 -exec=node --stack-size=8192 --disable-warning=ExperimentalWarning $executor ./..." \
+        "== GOOS=wasip1 GOARCH=wasm go vet ./...")" "the script's output"
+}
+
+# The first target waits for the last, as it can only where they run at once.
+test_go_arm64_runs_its_targets_at_once() {
+    run_same_bits_step arm64 'Tests on the targets'
+    echo arm64 > "$state/stub/go.hostarch"
+    echo "GODEBUG=cpu.all=off GOOS=wasip1" > "$state/stub/go.test-waits"
+    run_container_script
+    assert_script_status 0
+    assert_calls go 6
+}
+
+# A target that has not ended in 25 minutes is stopped, and says so after what it wrote; the others
+# are printed as they are.
+test_go_arm64_stops_a_target_at_25_minutes_and_prints_the_others() {
+    run_same_bits_step arm64 'Tests on the targets'
+    echo arm64 > "$state/stub/go.hostarch"
+    stub timeout
+    echo js-wasm > "$state/stub/timeout.expires"
+    run_container_script
+    assert_script_status 1
+    assert_calls timeout 3
+    assert_script_line "== GODEBUG=cpu.all=off go test -count=1 ./..."
+    assert_script_line "targets: js-wasm: did not end in 25 minutes"
+    assert_script_line "== GOOS=wasip1 GOARCH=wasm go vet ./..."
 }
 
 test_go_targets_refuses_an_amd64_target_on_another_host() {
@@ -1050,7 +1155,7 @@ test_go_targets_stops_without_a_target_it_knows() {
     assert_script_line "targets: no target wasm"
 }
 
-test_go_targets_fails_with_its_target_and_stops_at_the_first_that_fails() {
+test_go_targets_fails_with_its_target_and_runs_the_others_to_their_end() {
     run_same_bits_step target 'Tests on the targets' 386
     echo GOARCH=386 > "$state/stub/go.fails"
     run_container_script
@@ -1061,8 +1166,9 @@ test_go_targets_fails_with_its_target_and_stops_at_the_first_that_fails() {
     echo GODEBUG=cpu.all=off > "$state/stub/go.fails"
     run_container_script
     assert_script_status 1
-    assert_calls go 2
-    refute_script_has "GOOS=js"
+    assert_calls go 6
+    assert_script_line "go: a stand-in failure under GODEBUG=cpu.all=off"
+    assert_script_line "== GOOS=wasip1 GOARCH=wasm go vet ./..."
 }
 
 # The tests on wasip1: go test by an executor of the script's own in node:wasi, as

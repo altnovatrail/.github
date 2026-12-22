@@ -1,11 +1,17 @@
-# The image of the caller's toolchain stage and the caches of Go, for a job of the caller's own
-# that runs Go in that stage, as the job arm64 of the shared go.yml takes them by this action.
+# The image of a toolchain stage and the caches of Go, for a job of the caller's own that runs in
+# that stage, as the job arm64 of the shared go.yml takes them by this action.
 # A caller pins it by the SHA of a release of .github with its version beside it, and
 # Dependabot moves it in the group shared-workflows: nothing of it is copied into the caller.
 #
+# A job that needs the image alone names no check and calls it once, before its work: it takes no
+# Go caches. dockerfile names another Dockerfile of the workspace, by its path from the root, where
+# the job checks out more than one repository: the key is the hash of that file, so an entry is
+# shared by every Dockerfile that is the same byte for byte. save-image: "false" is for a job
+# beside which another saves the entry of the same key, as all the jobs of a matrix but one.
+#
 # A job calls it twice, both times with the same check, the word the key of the Go caches names
 # it by. First, before its work, without save: the image from the caller's cache of GitHub
-# Actions, or built from .devcontainer/Dockerfile on a miss and saved at once, on a push to main
+# Actions, or built from its Dockerfile on a miss and saved at once, on a push to main
 # alone; then the Go caches by the exact key, checked by go mod verify in every module
 # of the caller, or of another go.sum by the prefix, without the modules. Last, after its
 # work, with save: "true", which saves the Go caches by the key the first call asked for, on a
@@ -30,8 +36,17 @@ description: The image of the caller's toolchain stage and the caches of Go from
 
 inputs:
   check:
-    description: The check in the key of the Go caches, the caller's job, as binaries, in letters, digits, ., _ and -; the same both times.
-    required: true
+    description: The check in the key of the Go caches, the caller's job, as binaries, in letters, digits, ., _ and -; the same both times. Without it the image alone is taken, and no Go caches.
+    required: false
+    default: ""
+  dockerfile:
+    description: The Dockerfile with the stage toolchain, by its path from the root of the workspace, in letters, digits, ., _, - and /.
+    required: false
+    default: .devcontainer/Dockerfile
+  save-image:
+    description: '"false" where another job of the run saves the same image: it is then built on a miss and never saved. By default a push to main saves it on a miss.'
+    required: false
+    default: "true"
   save:
     description: '"true" for the last step of the job, after its work: saves the Go caches on a push to main, on a miss.'
     required: false
@@ -40,13 +55,17 @@ inputs:
 runs:
   using: composite
   steps:
-    # The inputs, before anything runs: save is true or false, check a word a key of the cache can
-    # hold, and the call without save the job's first.
+    # The inputs, before anything runs: save and save-image are true or false, check a word a key
+    # of the cache can hold, or nothing where the image alone is asked for, the Dockerfile a file
+    # inside the workspace — hashFiles gives nothing for any other, and the key would be one for all
+    # of them —, and the call without save the job's first.
     - name: Inputs
       shell: bash -e {0}
       env:
         CHECK: ${{ inputs.check }}
+        DOCKERFILE: ${{ inputs.dockerfile }}
         SAVE: ${{ inputs.save }}
+        SAVE_IMAGE: ${{ inputs.save-image }}
       run: |
         case $SAVE in
             true | false) ;;
@@ -55,6 +74,27 @@ runs:
                 exit 1
                 ;;
         esac
+        case $SAVE_IMAGE in
+            true | false) ;;
+            *)
+                echo "::error::save-image is \"${SAVE_IMAGE}\", not true or false."
+                exit 1
+                ;;
+        esac
+        if [ "$SAVE" = false ]; then
+            if ! [[ $DOCKERFILE =~ ^[A-Za-z0-9._/-]+$ ]] || [[ $DOCKERFILE == /* || /$DOCKERFILE/ == */../* ]]; then
+                echo "::error::dockerfile is \"${DOCKERFILE}\", not a path from the root of the workspace in letters, digits, ., _, - and /."
+                exit 1
+            fi
+            if [ ! -f "$DOCKERFILE" ]; then
+                echo "::error::There is no ${DOCKERFILE} in the workspace: check out the tree that holds it before this action."
+                exit 1
+            fi
+            if [ -z "$CHECK" ]; then
+                echo "No check is named: the image alone, without the Go caches."
+                exit 0
+            fi
+        fi
         if ! [[ $CHECK =~ ^[A-Za-z0-9._-]+$ ]]; then
             echo "::error::check is \"${CHECK}\", not a word of letters, digits, ., _ and -, which names the job in the key of its Go caches."
             exit 1
@@ -70,13 +110,14 @@ runs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/novatrail-toolchain.tar
-        key: toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.devcontainer/Dockerfile') }}
+        key: toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(inputs.dockerfile) }}
 
     - name: Toolchain image
       if: inputs.save != 'true'
       shell: bash -e {0}
       env:
-        SAVE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        DOCKERFILE: ${{ inputs.dockerfile }}
+        SAVE: ${{ inputs.save-image == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         STAGES: toolchain
       run: |
         # Each stage STAGES names, from its own file, novatrail-<stage>.tar, and as the one image
@@ -102,7 +143,7 @@ runs:
                 echo "::warning::The file of the ${stage} stage does not load as the image novatrail-toolchain: the image is built from the Dockerfile. A file from the cache does so on every run until its entry is deleted (gh cache delete) or the Dockerfile changes."
                 rm -f -- "$tar"
             fi
-            docker build --target "$stage" --tag novatrail-toolchain - < .devcontainer/Dockerfile
+            docker build --target "$stage" --tag novatrail-toolchain - < "${DOCKERFILE:-.devcontainer/Dockerfile}"
             # Only a job that saves writes the file. A file that came has its entry or its artifact
             # already, which no save replaces.
             if [ "$SAVE" = true ] && [ "$restored" = false ] && ! docker save --output "$tar" novatrail-toolchain; then
@@ -112,7 +153,7 @@ runs:
         done
 
     - name: Toolchain image into the cache
-      if: inputs.save != 'true' && steps.toolchain.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      if: inputs.save != 'true' && inputs.save-image == 'true' && steps.toolchain.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/novatrail-toolchain.tar
@@ -120,15 +161,15 @@ runs:
 
     - name: Go caches from the cache
       id: go-cache
-      if: inputs.save != 'true'
+      if: inputs.save != 'true' && inputs.check != ''
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/go-cache
-        key: go-${{ runner.os }}-${{ runner.arch }}-${{ inputs.check }}-${{ hashFiles('.devcontainer/Dockerfile') }}-${{ hashFiles('**/go.sum') }}
-        restore-keys: go-${{ runner.os }}-${{ runner.arch }}-${{ inputs.check }}-${{ hashFiles('.devcontainer/Dockerfile') }}-
+        key: go-${{ runner.os }}-${{ runner.arch }}-${{ inputs.check }}-${{ hashFiles(inputs.dockerfile) }}-${{ hashFiles('**/go.sum') }}
+        restore-keys: go-${{ runner.os }}-${{ runner.arch }}-${{ inputs.check }}-${{ hashFiles(inputs.dockerfile) }}-
 
     - name: Go caches
-      if: inputs.save != 'true'
+      if: inputs.save != 'true' && inputs.check != ''
       shell: bash -e {0}
       env:
         RESTORED: ${{ steps.go-cache.outputs.cache-matched-key }}
@@ -183,7 +224,7 @@ runs:
     # call saves by this key, worked out before the work could change a go.sum, as go.yml's jobs save
     # by theirs. The file lies outside the checkout and outside the folder of the caches.
     - name: Go caches key
-      if: inputs.save != 'true'
+      if: inputs.save != 'true' && inputs.check != ''
       shell: bash -e {0}
       env:
         KEY: ${{ steps.go-cache.outputs.cache-primary-key }}

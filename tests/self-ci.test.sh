@@ -59,6 +59,24 @@ test_self_ci_names_each_step_whose_script_fails_and_reads_the_rest() {
     refute_has "the step second fails"
 }
 
+# The job takes the image alone, of a Dockerfile in a folder of the workspace, and holds the action
+# to leaving the Go caches out.
+test_self_ci_runs_the_composite_action_for_the_image_alone_of_a_dockerfile_in_a_folder() {
+    use_workflow self-ci.yml
+    assert_eq "$(wf '[.jobs["toolchain-image"].steps[] | if .run then {name} else . end | if .uses then .uses |= sub("@[0-9a-f]{40}$"; "@<sha>") else . end]')" \
+        '[{"uses":"actions/checkout@<sha>","with":{"persist-credentials":false,"path":"tree"}},{"name":"Toolchain image","uses":"./tree/.github/actions/toolchain","with":{"dockerfile":"tree/.devcontainer/Dockerfile","save-image":"false"}},{"name":"The image and no Go caches"}]' \
+        "its steps"
+    select_step toolchain-image 'name=The image and no Go caches'
+    stub docker
+    run_step
+    assert_status 0
+    assert_call docker 1 run --rm novatrail-toolchain just --version
+    mkdir "$step_temp/go-cache"
+    run_step
+    assert_status 1
+    assert_line "::error::The action took the Go caches, and no check was named."
+}
+
 # The job takes the action by the local path twice, with the check action, round a build in the
 # image with the Go caches mounted, as a caller's job would by the SHA of a release.
 test_self_ci_runs_the_composite_action_as_a_callers_own_job() {
