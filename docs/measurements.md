@@ -105,6 +105,10 @@ Measured 2026-11-17, by the jobs and logs of their CI runs on GitHub, `gh api re
 - **`sim` after**, on `v0.1.31`, the matrix — the runs 43993294821, 44026045964, 44111779593 and 44113832679: "Tests on the targets" — `js-wasm` 145–238 s, `wasip1` 146–219 s, `386` 55–83 s, `amd64-v3` 42–63 s, `cpu-off` 38–66 s, together 456–585 s; in each job the restore 4–10 s and the load 12–34 s. Where the runners were free, "Go / targets" ended 4 min 53 s and 6 min 19 s after "Go / toolchain" started; in the runs of 15:13 and 15:23 the jobs of the matrix started 2–8 minutes after "Go / toolchain" ended, waiting for runners with other repositories' runs at the same time, and it ended 9 min 30 s and 10 min 57 s after. "Go / arm64" 7 min 24 s – 7 min 48 s, its targets `cpu-off js-wasm wasip1` one after another 366–384 s; the runs 7 min 28 s – 13 min 50 s. So the matrix shortens the targets on amd64 from 7.3 minutes to 4.9–6.3 where the runners were free, but the run of `sim` ends with "Go / arm64", as before, and is no shorter;
 - **`learner-model` and `engine`**, the runs 44117935535 and 44113686146 on `v0.1.31`: "Tests on the targets" 2–11 s, the load 12–28 s in each of the five jobs; their jobs started from 15:47:01 to 15:52:03 and from 15:26:48 to 15:29:34, 1–6 minutes after "Go / toolchain" ended, waiting for runners, and "Go / arm64" took 69 s and 91 s. Where the tests take seconds, the matrix gains nothing and costs four loads of the image and four jobs in the queue.
 
+### 2.9. The targets of "Go / arm64" at once
+
+The run 51034424631 of `sim` of 2026-12-22, its job "Go / arm64", read by `gh api repos/altnovatrail/sim/actions/jobs/157566480607/logs`, each target after the one before it: the job 468 s, `ci-test` about 46 s, `cpu-off` 32 s, `js-wasm` 175 s, of it 143 s one package's tests, `wasip1` 172 s, of it 142 s the same package's; the three together 379 s. Both long targets spend their time in one process on one thread, and the runner has four processors, so at once the three should end with the longest. How long they take at once is not measured yet: the first run of `sim` on the release that runs them so shows it.
+
 ## 3. The TypeScript wrapper
 
 ### 3.1. The trials #40 and #42
@@ -162,6 +166,10 @@ Measured 2026-11-16:
 Measured 2026-11-17, by the jobs of the CI runs of `app` on pushes to `main`, as in measurements 2.8, each a hit of the image of `main`:
 - **before**, on `.github` `v0.1.24`, the three browsers in "TypeScript / test" — the runs 43812111519, 43817272265 and 43885337488: `ci-test` 154–178 s, the job 3 min 40 s – 4 min 19 s; the runs 4 min 34 s and 4 min 35 s, and 7 min 54 s with the job 2 minutes in the queue;
 - **after**, on `v0.1.31`, with `engines` — the runs 43907812618, 44031212872, 44102877085 and 44114433580: `ci-test`, Node and Chromium with the coverage, 69–75 s, the job 2 min 0 s – 2 min 39 s; `ci-engines`, WebKit and Firefox, 90–109 s, the job 2 min 41 s – 3 min 5 s; in "TypeScript / engines" the restore 14–30 s and the load 30–58 s. The runs 3 min 7 s and 3 min 15 s, and 5 min 33 s and 7 min 0 s with the jobs 1.5–3 minutes in the queue. So where the runners are free, the run of `app` ends 1 min 19 s – 1 min 28 s sooner, for one load of the image and one `npm ci` more; the suite grew between the runs, `ci-test` and `ci-engines` together 164–184 s against 154–178 s.
+
+### 3.7. The nine jobs of `widgets`
+
+The run 51072393979 of `widgets` on `main`, 2026-12-22, by its jobs, each a hit of the image: `lessons` 902 s, `vectors` 847 s, `vectors-even` 804 s, `firefox-lessons` 748 s, `firefox` 735 s, `firefox-vectors` 724 s, `webkit-lessons` 701 s, `webkit-vectors` 671 s, `cells-vectors` 600 s; of the wrapper's own, `test` 719 s and `engines` 680 s. All are under the 20 minutes of a check of `typescript.yml`, the longest at three quarters of them.
 
 ## 4. The upload of coverage
 

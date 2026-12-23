@@ -6,34 +6,26 @@
 # shellcheck source=tests/lib.sh
 . "${BASH_SOURCE[0]%/*}/lib.sh"
 
-# The checks of the matrix, without the input engines and with it, one a line: the two lists the
-# expression of the matrix chooses between, which must be the whole expression.
+# The checks of the matrix, one a line, with the input engines or without it, and with the names of
+# the input checks, a JSON list, after the shared ones. The harness evaluates no expression: its
+# text is held whole, and what it gives is worked out here.
 typescript_checks() {
-    local expression lists with without
-    local head="\${{ fromJSON(inputs.engines && '" between="' || '" tail="') }}"
-    expression=$(wf_raw '.jobs.check.strategy.matrix.check')
-    lists=${expression#"$head"}
-    lists=${lists%"$tail"}
-    with=${lists%%"$between"*}
-    without=${lists#*"$between"}
-    [ "$head$with$between$without$tail" = "$expression" ] && [[ $with$without != *"'"* ]] ||
-        fail "the matrix of check chooses its checks otherwise than by inputs.engines: $expression"
-    # As matrix_values holds a literal matrix: a list, not empty, of strings alone.
-    for lists in "$with" "$without"; do
-        jq -e 'type == "array" and length > 0 and all(type == "string")' <<< "$lists" > /dev/null 2>&1 ||
-            fail "the matrix of check gives no list of strings: $lists"
-    done
+    local engines="" further
+    assert_eq "$(wf_raw '.jobs.check.strategy.matrix.check')" \
+        "\${{ fromJSON(format('[\"lint\", \"test\"{0}, \"vuln\", \"licenses\"{1}]', inputs.engines && ', \"engines\"' || '', join(fromJSON(inputs.checks), '') != '' && format(', \"{0}\"', join(fromJSON(inputs.checks), '\", \"')) || '')) }}" "the matrix of check"
     case $1 in
-        with) jq -r '.[]' <<< "$with" ;;
-        without) jq -r '.[]' <<< "$without" ;;
+        with) engines=', "engines"' ;;
+        without) ;;
         *) harness_refuse "typescript_checks takes with or without, not $1" ;;
     esac
+    further=$(jq -r 'if length > 0 then ", \"" + join("\", \"") + "\"" else "" end' <<< "${2:-[]}")
+    jq -r '.[]' <<< "[\"lint\", \"test\"$engines, \"vuln\", \"licenses\"$further]"
 }
 
-test_typescript_is_called_with_the_input_engines_alone_no_secrets_and_gives_the_token_to_the_coverage_job_alone() {
+test_typescript_is_called_with_the_inputs_engines_and_checks_alone_no_secrets_and_gives_the_token_to_the_coverage_job_alone() {
     use_workflow typescript.yml
     assert_eq "$(wf '.on.workflow_call | keys')" '["inputs"]' "on"
-    assert_eq "$(wf '.on.workflow_call.inputs | map_values({type, default})')" '{"engines":{"type":"boolean","default":false}}' "the inputs"
+    assert_eq "$(wf '.on.workflow_call.inputs | map_values({type, default})')" '{"engines":{"type":"boolean","default":false},"checks":{"type":"string","default":"[]"}}' "the inputs"
     assert_eq "$(wf '.permissions')" '{"contents":"read"}' "the workflow's permissions"
     assert_eq "$(wf '.jobs | keys')" '["check","coverage","toolchain"]' "the jobs"
     assert_eq "$(wf '[.jobs | to_entries[] | select(.value | has("permissions")) | .key]')" '["coverage"]' "the jobs with permissions of their own"
@@ -75,6 +67,39 @@ test_typescript_runs_the_check_engines_with_the_input_alone() {
     assert_eq "$(typescript_checks with)" $'lint\ntest\nengines\nvuln\nlicenses' "the checks with engines"
 }
 
+# The names of the input checks come after the shared ones, as jobs of the same matrix.
+test_typescript_runs_the_callers_further_checks_after_the_shared_ones() {
+    use_workflow typescript.yml
+    assert_eq "$(typescript_checks with '["lessons","webkit-lessons"]')" $'lint\ntest\nengines\nvuln\nlicenses\nlessons\nwebkit-lessons' "the checks with engines and two more"
+    assert_eq "$(typescript_checks without '["lessons"]')" $'lint\ntest\nvuln\nlicenses\nlessons' "the checks with one more"
+}
+
+# A further check runs in the stage toolchain, where the browsers are, whatever the core; a name no
+# recipe of a check has stops its job.
+test_typescript_runs_a_further_check_in_the_stage_toolchain_and_refuses_a_name_no_recipe_has() {
+    local check
+    use_workflow typescript.yml
+    for check in lessons webkit-lessons vectors-2; do
+        select_step check 'name=Name of the check'
+        ctx matrix.check "$check"
+        run_step
+        assert_status 0
+        select_step check 'name=Toolchain stage'
+        ctx matrix.check "$check"
+        ctx needs.toolchain.outputs.core toolchain-core
+        run_step
+        assert_status 0
+        assert_output stage toolchain
+    done
+    for check in "" Lessons "a b" -lessons lessons- 'a$b' "a;b"; do
+        select_step check 'name=Name of the check'
+        ctx matrix.check "$check"
+        run_step
+        assert_status 1
+        assert_line "::error::The input checks names \"${check}\", not a word of small letters, digits and -, as a recipe ci-<name> has it."
+    done
+}
+
 test_typescript_checks_the_submodule_out_for_the_licenses_job_alone() {
     use_workflow typescript.yml
     assert_eq "$(wf '.jobs.check.steps[0].with')" \
@@ -94,17 +119,17 @@ test_typescript_builds_the_toolchain_stage_and_caches_it_as_go_does() {
     assert_eq "$typescript" "$go" "the toolchain stage, its cache and the job toolchain"
 }
 
-test_typescript_runs_each_recipe_with_ci_and_the_jobs_test_and_engines_alone_with_the_hosts_ipc() {
+test_typescript_runs_each_recipe_with_ci_and_those_with_browsers_alone_with_the_hosts_ipc() {
     use_workflow typescript.yml
     local checks check
     local -a ipc
-    checks=$(typescript_checks with)
+    checks=$(typescript_checks with '["lessons"]')
     select_step check 'name=ci-${{ matrix.check }}'
     stub docker
     runner_env STRAY_TOKEN "a variable of the runner's the step does not name"
     for check in $checks; do
         ipc=()
-        case $check in test | engines) ipc=(--ipc=host) ;; esac
+        case $check in test | engines | lessons) ipc=(--ipc=host) ;; esac
         ctx matrix.check "$check"
         run_step
         assert_status 0

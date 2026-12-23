@@ -11,6 +11,11 @@
 # coverage, so that the two take their time side by side. The three browsers are those of the
 # toolchain stage of spec's kind typescript.
 #
+# With checks, a JSON list of names as '["lessons", "vectors"]', each name is one more job, which
+# runs the caller's recipe ci-<name> as engines runs, in the stage toolchain with the browsers'
+# flags, as the check "TypeScript / <name>": for tests in the browsers that ci-test and
+# ci-engines cannot hold within a job's limit of time.
+#
 # ci-test writes its coverage to coverage/lcov.info, which the job coverage sends to Codecov by
 # OIDC, with no secret. "TypeScript / coverage" is no check of the ruleset:
 # codecov/patch, which Codecov sets from the upload, is.
@@ -43,6 +48,10 @@ on:
         description: Run the tests in WebKit and Firefox by the recipe ci-engines, as the check "TypeScript / engines".
         type: boolean
         default: false
+      checks:
+        description: Further checks, a JSON list of names in letters, digits and -, each run by the recipe ci-<name> in the stage toolchain with the browsers' flags, as the check "TypeScript / <name>".
+        type: string
+        default: "[]"
 
 permissions:
   contents: read
@@ -160,7 +169,7 @@ jobs:
                   echo "::warning::The file of the ${stage} stage does not load as the image novatrail-toolchain: the image is built from the Dockerfile. A file from the cache does so on every run until its entry is deleted (gh cache delete) or the Dockerfile changes."
                   rm -f -- "$tar"
               fi
-              docker build --target "$stage" --tag novatrail-toolchain - < .devcontainer/Dockerfile
+              docker build --target "$stage" --tag novatrail-toolchain - < "${DOCKERFILE:-.devcontainer/Dockerfile}"
               # Only a job that saves writes the file. A file that came has its entry or its artifact
               # already, which no save replaces.
               if [ "$SAVE" = true ] && [ "$restored" = false ] && ! docker save --output "$tar" novatrail-toolchain; then
@@ -212,7 +221,9 @@ jobs:
 
   check:
     # Named after the check, so that each reads "<calling job> / <check>": "TypeScript / lint" for
-    # ci-lint. The check engines is in the matrix with the input alone.
+    # ci-lint. The check engines is in the matrix with its input alone, and the names of the input
+    # checks come after the shared ones: join puts them into the text of the list, since an
+    # expression has no other way to add one list to another.
     name: ${{ matrix.check }}
     needs: toolchain
     if: ${{ !cancelled() }}
@@ -222,7 +233,7 @@ jobs:
       # Every check reports on its own, rather than the first one to fail cancelling the rest.
       fail-fast: false
       matrix:
-        check: ${{ fromJSON(inputs.engines && '["lint", "test", "engines", "vuln", "licenses"]' || '["lint", "test", "vuln", "licenses"]') }}
+        check: ${{ fromJSON(format('["lint", "test"{0}, "vuln", "licenses"{1}]', inputs.engines && ', "engines"' || '', join(fromJSON(inputs.checks), '') != '' && format(', "{0}"', join(fromJSON(inputs.checks), '", "')) || '')) }}
     steps:
       # Without the spec submodule, but for the licenses job: code takes spec's files from spec's
       # releases, not from the submodule, so a check that reads spec/ fails here as it
@@ -232,6 +243,17 @@ jobs:
         with:
           submodules: ${{ matrix.check == 'licenses' }}
           persist-credentials: false
+
+      # The names of the input checks are the caller's: one that no recipe can have stops its job here,
+      # with the reason, rather than in just.
+      - name: Name of the check
+        env:
+          CHECK: ${{ matrix.check }}
+        run: |
+          if ! [[ $CHECK =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
+              echo "::error::The input checks names \"${CHECK}\", not a word of small letters, digits and -, as a recipe ci-<name> has it."
+              exit 1
+          fi
 
       # The stage of this check: lint, vuln and licenses, which start no browser and run no
       # test, take the one the job toolchain names for them, and the rest toolchain. Without a name
@@ -298,7 +320,7 @@ jobs:
                   echo "::warning::The file of the ${stage} stage does not load as the image novatrail-toolchain: the image is built from the Dockerfile. A file from the cache does so on every run until its entry is deleted (gh cache delete) or the Dockerfile changes."
                   rm -f -- "$tar"
               fi
-              docker build --target "$stage" --tag novatrail-toolchain - < .devcontainer/Dockerfile
+              docker build --target "$stage" --tag novatrail-toolchain - < "${DOCKERFILE:-.devcontainer/Dockerfile}"
               # Only a job that saves writes the file. A file that came has its entry or its artifact
               # already, which no save replaces.
               if [ "$SAVE" = true ] && [ "$restored" = false ] && ! docker save --output "$tar" novatrail-toolchain; then
@@ -309,8 +331,8 @@ jobs:
 
       # As in go.yml, the container runs as the runner's user, with its home in /tmp, and it has
       # the network npm ci and npm audit need. Playwright recommends --init for any container and
-      # --ipc=host for Chromium: only the jobs test and engines, where the browsers run, get
-      # the latter, and the checks that start none keep Docker's own IPC namespace. WebKit and
+      # --ipc=host for Chromium: the jobs where the browsers run, test, engines and those of the
+      # input checks, get the latter, and the checks that start none keep Docker's own IPC namespace. WebKit and
       # Firefox get it too: without engines, ci-test runs them beside Chromium, and with it they
       # keep the flags they run under there. Of the step's environment only CI goes in, which
       # GitHub sets to true on every runner: by it Vitest runs its browser headless and refuses
@@ -319,8 +341,8 @@ jobs:
         env:
           RECIPE: ci-${{ matrix.check }}
         run: |
-          ipc=()
-          case "$RECIPE" in ci-test | ci-engines) ipc=(--ipc=host) ;; esac
+          ipc=(--ipc=host)
+          case "$RECIPE" in ci-lint | ci-vuln | ci-licenses) ipc=() ;; esac
           docker run --rm --init "${ipc[@]}" --user "$(id -u):$(id -g)" \
               --env HOME=/tmp --env CI \
               --volume "$PWD:/work" --workdir /work \
@@ -345,7 +367,8 @@ jobs:
   # the token, which only Codecov accepts and which grants nothing in the repository, and it runs
   # none of the repository's code. A pull request from a fork gets no token: the action then sends
   # the report without one, as Codecov takes it from a fork's branch. The job waits for every check,
-  # as spec's upload does: a red one holds the merge anyway.
+  # as spec's upload does, those of the input checks too: a red one leaves the pull request without
+  # codecov/patch, so it holds the merge even before the ruleset names it.
   #
   # Any failure of the job fails a pull request, so that a missing codecov/patch has its reason in
   # sight. Elsewhere, on main, it does not fail the run: the caller's release waits for CI to pass,

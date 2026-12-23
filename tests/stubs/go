@@ -11,6 +11,8 @@
 # triggered" in both builds: the same assembler, so that only the message tells. The control, the
 # package . of a module named by -C, fuses on every target unless stub/go.control-unfused is
 # there. A package stub/go.broken names does not build.
+# A go test under the first word of stub/go.test-waits waits, up to ten seconds, for one under the
+# second to have begun, as it can only when the two run at once.
 # Any other call — go test, go vet, a plain go build — ends with 1 when a line of stub/go.fails is
 # a word of the call's build variables, as GOARCH=386, and with 0 otherwise.
 set -euo pipefail
@@ -92,6 +94,20 @@ if [ "${1-}" = build ] && [ "${2-}" = -o ] && [ "${3-}" = /dev/null ] && [[ ${4-
         echo "TEXT $package plain"
     fi
     exit 0
+fi
+if [ "${1-}" = test ] && [ -f "$state/stub/go.test-waits" ]; then
+    read -r waiter awaited < "$state/stub/go.test-waits"
+    if [[ " $build " == *" $awaited "* ]]; then : > "$state/run/tested"; fi
+    if [[ " $build " == *" $waiter "* ]]; then
+        for _ in $(seq 100); do
+            if [ -e "$state/run/tested" ]; then break; fi
+            sleep 0.1
+        done
+        if [ ! -e "$state/run/tested" ]; then
+            echo "go: go test under $waiter waited in vain for $awaited" >&2
+            exit 1
+        fi
+    fi
 fi
 if [ -f "$state/stub/go.fails" ]; then
     while IFS= read -r word; do
